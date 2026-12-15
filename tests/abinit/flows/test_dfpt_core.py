@@ -81,6 +81,111 @@ def test_run_silicon_carbide_shg(
             assert output1.output.born is None
 
 
+def test_run_silicon_carbide_shg_scissor_combined(
+    mock_abinit: Callable,
+    mock_mrgddb: Callable,
+    mock_anaddb: Callable,
+    abinit_test_dir: Path,
+    clean_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Test the combined no-scissor/with-scissor SHG flow end to end with mocked outputs.
+
+    This test runs the flow built by ``ShgFlowMaker.with_scissor_combined``
+    locally with mocked ABINIT/MrgDdb/Anaddb runs. A scissor of 0.0 is used so
+    that the scissored branch is physically identical to the no-scissor one and
+    its reference outputs can be shared; the scissored-branch reference inputs
+    (with ``dfpt_sciss`` and the 1WF warm-start wiring) were recorded from the
+    flow itself. The mock input checks therefore verify that the scissored DDE
+    jobs carry ``dfpt_sciss`` and read the 1WF files of the no-scissor DDE jobs,
+    and that the two branches keep separate MrgDdb/Anaddb chains.
+
+    Parameters
+    ----------
+    mock_abinit
+        Fixture to mock ABINIT runs.
+    mock_mrgddb
+        Fixture to mock mrgddb runs.
+    mock_anaddb
+        Fixture to mock anaddb runs.
+    abinit_test_dir
+        Path to the ABINIT test directory.
+    clean_dir
+        Fixture to provide a clean working directory.
+    monkeypatch
+        Fixture to patch the abipy abiget helper used at flow-construction
+        time with the recorded reference result.
+    """
+    from abipy.abio.inputs import AbinitInput
+    from jobflow import run_locally
+    from monty.serialization import loadfn
+    from pymatgen.core.structure import Structure
+
+    from atomate2.abinit.schemas.anaddb import AnaddbTaskDoc
+    from atomate2.utils.testing.abinit import load_abiget_result
+
+    test_dir = (
+        abinit_test_dir
+        / "flows"
+        / "dfpt_core"
+        / "ShgFlowMaker"
+        / "silicon_carbide_shg_scissor_combined"
+    )
+    structure = Structure.from_file(test_dir / "initial_structure.json.gz")
+    maker_info = loadfn(test_dir / "maker.json.gz")
+    maker = maker_info["maker"]
+    ref_paths = loadfn(test_dir / "ref_paths.json.gz")
+
+    # Replay the recorded DTE perturbations instead of running abiget: the
+    # combined flow builds the DDE/DTE jobs at construction time, so there is
+    # no generate_perts job in which the mock could replay them
+    abiget_ref = loadfn(
+        abinit_test_dir
+        / "flows"
+        / "dfpt_core"
+        / "ShgFlowMaker"
+        / "silicon_carbide_shg"
+        / "generate_perts"
+        / "1"
+        / "abiget.json.gz"
+    )
+    dte_perts = load_abiget_result(
+        "abiget_irred_dteperts", abiget_ref["abiget_irred_dteperts"]["default"]
+    )
+    monkeypatch.setattr(
+        AbinitInput,
+        "abiget_irred_dteperts",
+        lambda _self, *_args, **_kwargs: dte_perts,
+    )
+
+    # Setup mock fixtures with reference paths
+    mock_abinit(ref_paths)
+    mock_mrgddb(ref_paths)
+    mock_anaddb(ref_paths)
+
+    # Create and run the flow locally, ensuring successful completion
+    flow_or_job = maker.make(structure)
+    responses = run_locally(
+        flow_or_job, create_folders=True, ensure_success=True, raise_immediately=True
+    )
+
+    # Validate the number of jobs executed
+    # Expected: 1 SCF + 3 DDK + 3 DDE + 3 scissored DDE + 4 DTE + 4 scissored
+    # DTE + 1 mrgddb + 1 scissored mrgddb + 1 anaddb + 1 scissored anaddb
+    assert len(responses) == 22
+
+    # Verify each job in the flow and that both branches produced an Anaddb doc
+    anaddb_outputs = []
+    for job, _ in flow_or_job.iterflow():
+        assert len(responses[job.uuid]) == 1
+        if job.name.startswith("Anaddb"):
+            output = responses[job.uuid][1].output
+            assert isinstance(output, AnaddbTaskDoc)
+            anaddb_outputs.append(output)
+    assert len(anaddb_outputs) == 2
+
+
 def test_shg_flow_maker_with_scissor_combined(
     abinit_test_dir: Path,
     clean_dir: Path,
