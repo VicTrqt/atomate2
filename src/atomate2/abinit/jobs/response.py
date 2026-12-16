@@ -259,6 +259,7 @@ def generate_perts(
     wfq_maker: NonSCFMaker | None = None,
     phonon_maker: ResponseMaker | None = None,
     dte_maker: ResponseMaker | None = None,
+    dde_warm_start_from: list | None = None,
 ) -> Flow:
     """
     Generate DFPT perturbation calculations for response properties.
@@ -309,6 +310,11 @@ def generate_perts(
     dte_maker : ResponseMaker or None
         Maker for DTE (mixed derivative) calculations. If None, DTE
         calculations are skipped.
+    dde_warm_start_from : list or None
+        Optional previous DDE output directories, one per DDE perturbation,
+        whose 1WF files warm-start the DDE jobs (ABINIT RF restart). The
+        dde_maker's generator must declare the matching ``dde:1WF`` dependency.
+        Default is None (no warm start).
 
     Returns
     -------
@@ -362,7 +368,17 @@ def generate_perts(
         else:
             dde_perts = [{"idir": 1}, {"idir": 2}, {"idir": 3}]
 
-        dde_prev = scf_output + ddk_output
+        dde_prev: list[str] | list[list[str]] = scf_output + ddk_output
+        if dde_warm_start_from is not None:
+            warm_start = list(dde_warm_start_from)
+            if len(warm_start) != len(dde_perts):
+                raise ValueError(
+                    "dde_warm_start_from must provide one directory per DDE "
+                    f"perturbation ({len(dde_perts)}), got {len(warm_start)}."
+                )
+            # each DDE job additionally reads the 1WF files of the
+            # corresponding warm-start directory (RF restart)
+            dde_prev = [[*scf_output, *ddk_output, warm] for warm in warm_start]
         dde_jobs = get_jobs(dde_perts, rf_maker=dde_maker, prev_outputs=dde_prev)
 
         outputs["perts"]["dde"] = [j.output for j in dde_jobs]

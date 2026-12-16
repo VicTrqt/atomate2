@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from copy import deepcopy
+from dataclasses import dataclass, field, fields, replace
 from typing import TYPE_CHECKING
 
 import abipy.core.abinit_units as abu
+from abipy.abio.input_tags import DDE
+from jobflow import Flow, Response, job
 
 from atomate2.abinit.flows.dfpt_base import DfptFlowMaker
 from atomate2.abinit.jobs.anaddb import AnaddbDfptDteMaker, AnaddbPhBandsDOSMaker
@@ -20,11 +23,19 @@ from atomate2.abinit.jobs.response import (
 from atomate2.abinit.sets.core import PhononsStaticSetGenerator, ShgStaticSetGenerator
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from jobflow import Maker
+    from pymatgen.core.structure import Structure
 
     from atomate2.abinit.jobs.base import BaseAbinitMaker
 
-__all__ = ["PhononMaker", "ShgFlowMaker"]
+__all__ = [
+    "PhononMaker",
+    "ShgFlowMaker",
+    "ShgScissorCombinedFlowMaker",
+    "shg_scissor_combined_flow",
+]
 
 
 @dataclass
@@ -51,7 +62,9 @@ class ShgFlowMaker(DfptFlowMaker):
     dde_maker : .BaseAbinitMaker
         The maker for DDE calculations. Defaults to DdeMaker.
     dte_maker : .BaseAbinitMaker
-        The maker for DTE calculations. Defaults to DteMaker.
+        The maker for DTE calculations. Defaults to DteMaker. Required: the
+        DTE is what produces the SHG (chi-2) tensor (DDE and DDK are then
+        required as well, as enforced by :meth:`DfptFlowMaker.__post_init__`).
     anaddb_maker : .Maker or None
         The maker to analyze the merged DDB with ANADDB. Defaults to
         AnaddbDfptDteMaker.
@@ -66,6 +79,15 @@ class ShgFlowMaker(DfptFlowMaker):
     dde_maker: BaseAbinitMaker = field(default_factory=DdeMaker)
     dte_maker: BaseAbinitMaker = field(default_factory=DteMaker)
     anaddb_maker: Maker | None = field(default_factory=AnaddbDfptDteMaker)
+
+    def __post_init__(self) -> None:
+        """Run the base validation, then require a dte_maker (it produces chi-2)."""
+        super().__post_init__()
+        if self.dte_maker is None:
+            raise ValueError(
+                "ShgFlowMaker requires a dte_maker: the DTE calculations are "
+                "what produce the SHG (chi-2) tensor."
+            )
 
     @classmethod
     def with_scissor(cls, scissor: float) -> ShgFlowMaker:
@@ -110,6 +132,177 @@ class ShgFlowMaker(DfptFlowMaker):
             ),
             name="DFPT Chi2 SHG with scissor",
         )
+
+
+@dataclass
+class ShgScissorCombinedFlowMaker(ShgFlowMaker):
+    """
+    Maker computing the SHG both without and with a scissor in one flow.
+
+    Same makers as :class:`ShgFlowMaker`, plus the scissor value. The flow
+    is the usual no-scissor SHG flow (shared SCF and DDK, DDE, DTE, MrgDdb,
+    Anaddb) with a second chain grafted onto the no-scissor DDE outputs:
+    scissored DDE jobs warm-started from the no-scissor DDE 1WF files
+    (ABINIT RF restart) and carrying ``dfpt_sciss``, then their own DTE,
+    MrgDdb and Anaddb. The two DDBs are never merged. Since the scissor only
+    modifies the E-field Sternheimer solves, both branches reproduce the
+    standalone flows with the same ``tolwfr``; only the scissored DDE needs
+    fewer iterations.
+
+    Parameters
+    ----------
+    scissor : float
+        Scissor correction applied to the band gap in the scissored branch,
+        in eV.
+    """
+
+    name: str = "DFPT Chi2 SHG with and without scissor"
+    scissor: float = 0.0
+
+    def make(
+        self,
+        structure: Structure | None = None,
+        restart_from: str | Path | None = None,
+    ) -> Flow:
+        """
+        Create the combined no-scissor/with-scissor SHG flow.
+
+        The no-scissor branch uses the same helpers as
+        :meth:`DfptFlowMaker.make`; the scissored chain is a second
+        ``generate_perts`` job warm-started via ``dde_warm_start_from``.
+
+        Parameters
+        ----------
+        structure : Structure or None
+            A pymatgen Structure object. If None, the structure should be
+            provided through the restart_from directory.
+        restart_from : str or Path or None
+            Path to a previous calculation directory to restart from.
+
+        Returns
+        -------
+        Flow
+            A jobflow Flow with shared SCF/DDK jobs and two separate
+            DDE/DTE/MrgDdb/Anaddb chains.
+        """
+        # Shared SCF and DDK, then the usual no-scissor chain, both built with
+        # the same helpers as the standard DfptFlowMaker.make flow
+        static_job, ddk_calcs = self._make_scf_and_ddk(
+            structure=structure, restart_from=restart_from
+        )
+        pert_plain = self._make_pert_job(static_job, ddk_calcs)
+        jobs: list = [static_job, ddk_calcs, pert_plain]
+        jobs.extend(
+            self._make_mrgddb_anaddb(
+                pert_plain,
+                static_job,
+                makers=(self.dde_maker, self.dte_maker, self.phonon_maker),
+            )
+        )
+
+        # Scissored DDE maker: same as the no-scissor one, plus dfpt_sciss
+        # and the dde:1WF dependency used to read the no-scissor DDE 1WF
+        # files as the initial guess (ABINIT RF restart)
+        sciss_dde_maker = deepcopy(self.dde_maker)
+        sciss_dde_maker.name = "DDE calculation (scissor)"
+        sciss_gen = sciss_dde_maker.input_set_generator
+        sciss_gen.user_abinit_settings = {
+            **sciss_gen.user_abinit_settings,
+            "dfpt_sciss": self.scissor * abu.eV_Ha,
+        }
+        sciss_gen.prev_outputs_deps = (*sciss_gen.prev_outputs_deps, f"{DDE}:1WF")
+        sciss_dte_maker = deepcopy(self.dte_maker)
+        sciss_dte_maker.name = "DTE calculation (scissor)"
+
+        # Scissored DDE + DTE chain, warm-started from the no-scissor DDE
+        # (still linked to the shared SCF and DDK outputs). The dependency
+        # on pert_plain creates the warm-start edge in the flow graph.
+        pert_sciss = self._make_pert_job(
+            static_job,
+            ddk_calcs,
+            dde_maker=sciss_dde_maker,
+            dte_maker=sciss_dte_maker,
+            dde_warm_start_from=pert_plain.output["dirs"]["dde"],
+        )
+        pert_sciss.append_name(" (scissor)", dynamic=False)
+        jobs.append(pert_sciss)
+
+        # The scissored chain gets its own MrgDdb and Anaddb jobs, so that the
+        # scissored DDB is never merged with the no-scissor one
+        jobs.extend(
+            self._make_mrgddb_anaddb(
+                pert_sciss,
+                static_job,
+                makers=(sciss_dde_maker, sciss_dte_maker, None),
+                mrgddb_maker=replace(self.mrgddb_maker, name="Merge DDB (scissor)"),
+                anaddb_maker=replace(self.anaddb_maker, name="Anaddb (scissor)"),
+            )
+        )
+
+        return Flow(jobs, output=[j.output for j in jobs], name=self.name)
+
+
+@job
+def shg_scissor_combined_flow(
+    maker: ShgFlowMaker,
+    structure: Structure,
+    bandgap_high: float,
+    bandgap_low: float = 0.0,
+    restart_from: str | Path | None = None,
+) -> Response:
+    """
+    Build the combined no-scissor/with-scissor SHG flow at run time.
+
+    Job wrapper around :meth:`ShgScissorCombinedFlowMaker.make` for when the
+    scissor is only known as the output of an upstream job (e.g. a band
+    structure band gap): job arguments are resolved at run time, so
+    ``structure`` and ``bandgap_high`` may be output references, and the
+    scissor ``bandgap_high - bandgap_low`` is computed inside this job
+    (references do not support arithmetic at construction time). Example:
+
+    .. code-block:: python
+
+        flow = Flow(
+            [
+                bs_job,
+                shg_scissor_combined_flow(
+                    ShgFlowMaker(),
+                    bs_job.output.structure,
+                    bs_job.output.bandgap,
+                    bandgap_low=lda_gap,
+                ),
+            ]
+        )
+
+    Parameters
+    ----------
+    maker : ShgFlowMaker
+        Maker whose configuration is used; converted to a
+        :class:`ShgScissorCombinedFlowMaker` with the computed scissor.
+    structure : Structure
+        A pymatgen Structure object (or an upstream job output providing one).
+    bandgap_high : float
+        Higher-level (e.g. GW) band gap in eV (or an upstream job output).
+    bandgap_low : float
+        Lower-level (e.g. LDA) reference band gap in eV. Default is 0.0.
+    restart_from : str or Path or None
+        Path to a previous calculation directory to restart from.
+
+    Returns
+    -------
+    Response
+        A jobflow Response replacing this job with the combined flow.
+    """
+    scissor = bandgap_high - bandgap_low
+    maker_fields = {f.name: getattr(maker, f.name) for f in fields(maker)}
+    maker_fields.pop("scissor", None)
+    if not isinstance(maker, ShgScissorCombinedFlowMaker):
+        # use the combined flow name unless the maker is already combined
+        maker_fields["name"] = ShgScissorCombinedFlowMaker.name
+    combined_maker = ShgScissorCombinedFlowMaker(**maker_fields, scissor=scissor)
+    return Response(
+        replace=combined_maker.make(structure=structure, restart_from=restart_from)
+    )
 
 
 @dataclass
