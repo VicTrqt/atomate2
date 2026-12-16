@@ -177,17 +177,9 @@ class ShgScissorCombinedFlowMaker(ShgFlowMaker):
             A jobflow Flow computing the SHG both without and with the
             scissor, with shared SCF and DDK jobs and two separate
             DDE/DTE/MrgDdb/Anaddb chains.
-        """
-        return self._make_with_scissor(structure=structure, restart_from=restart_from)
 
-    def _make_with_scissor(
-        self,
-        structure: Structure | None = None,
-        restart_from: str | Path | None = None,
-    ) -> Flow:
-        """
-        Build the combined flow by grafting a scissored chain onto the usual flow.
-
+        Notes
+        -----
         The no-scissor branch is built with the same helpers as the standard
         :meth:`DfptFlowMaker.make` flow (shared SCF and DDK jobs, DDE, DTE,
         MrgDdb, Anaddb). On top of it, a second chain is appended: a scissored
