@@ -91,14 +91,12 @@ def test_run_silicon_carbide_shg_scissor_combined(
     """
     Test the combined no-scissor/with-scissor SHG flow end to end with mocked outputs.
 
-    This test runs the flow built by ``ShgScissorCombinedFlowMaker``
-    locally with mocked ABINIT/MrgDdb/Anaddb runs. A scissor of 0.0 is used so
-    that the scissored branch is physically identical to the no-scissor one and
-    its reference outputs can be shared; the scissored-branch reference inputs
-    (with ``dfpt_sciss`` and the 1WF warm-start wiring) were recorded from the
-    flow itself. The mock input checks therefore verify that the scissored DDE
-    jobs carry ``dfpt_sciss`` and read the 1WF files of the no-scissor DDE jobs,
-    and that the two branches keep separate MrgDdb/Anaddb chains.
+    Runs the flow built by ``ShgScissorCombinedFlowMaker`` with mocked
+    ABINIT/MrgDdb/Anaddb. A scissor of 0.0 makes the scissored branch
+    physically identical to the no-scissor one, so its reference outputs are
+    shared; its reference inputs (``dfpt_sciss``, 1WF warm-start wiring) were
+    recorded from the flow itself and are verified exactly by the mock input
+    checks.
 
     Parameters
     ----------
@@ -171,15 +169,11 @@ def test_shg_scissor_combined_flow_maker(
     """
     Test the structure of the combined no-scissor/with-scissor SHG flow.
 
-    This test builds the flow built by ``ShgScissorCombinedFlowMaker``
-    and checks its structure without running ABINIT. It asserts that the
-    no-scissor branch is the usual ShgFlowMaker flow with the SCF and DDK jobs
-    shared by both branches, that the scissored chain is warm-started from the
-    no-scissor DDE through the 1WF (get1wf/ird1wf) dependency edge, that
-    ``dfpt_sciss`` appears only in the scissored branch, and that the two
-    branches keep separate MrgDdb/Anaddb chains so that the two DDBs are never
-    merged. It also checks that the ``shg_scissor_combined_flow`` job wrapper
-    accepts the structure and band gap as outputs of an upstream job.
+    Builds the ``ShgScissorCombinedFlowMaker`` flow without running ABINIT and
+    asserts: shared SCF/DDK jobs, the warm-start edge from the no-scissor DDE,
+    ``dfpt_sciss`` only in the scissored branch, separate MrgDdb/Anaddb chains
+    (the two DDBs are never merged), and that the ``shg_scissor_combined_flow``
+    wrapper accepts upstream job outputs.
 
     Parameters
     ----------

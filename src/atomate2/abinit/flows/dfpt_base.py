@@ -254,18 +254,7 @@ class DfptFlowMaker(Maker):
         """
         Build the SCF job and the DDK flow shared by all perturbation chains.
 
-        Parameters
-        ----------
-        structure : Structure or None
-            A pymatgen Structure object. If None, the structure should be
-            provided through the restart_from directory.
-        restart_from : str or Path or None
-            Path to a previous calculation directory to restart from.
-
-        Returns
-        -------
-        tuple[Job, Flow or None]
-            The static job and the DDK flow (None if no ddk_maker is set).
+        Returns the static job and the DDK flow (None if no ddk_maker).
         """
         static_job = self.static_maker.make(
             structure=structure, restart_from=restart_from
@@ -304,25 +293,9 @@ class DfptFlowMaker(Maker):
         """
         Build the ``generate_perts`` job for a set of response makers.
 
-        Parameters
-        ----------
-        static_job : Job
-            The SCF job providing the ground-state input and outputs.
-        ddk_calcs : Flow or None
-            The DDK flow providing the DDK outputs, or None.
-        dde_maker : .BaseAbinitMaker or None
-            The DDE maker to use. Defaults to ``self.dde_maker``.
-        dte_maker : .BaseAbinitMaker or None
-            The DTE maker to use. Defaults to ``self.dte_maker``.
-        dde_warm_start_from : list or None
-            Optional per-perturbation list of previous DDE output directories
-            whose 1WF files are read by the DDE jobs as the initial guess
-            (ABINIT RF restart). Forwarded to :func:`.generate_perts`.
-
-        Returns
-        -------
-        Job
-            The ``generate_perts`` job.
+        ``dde_maker``/``dte_maker`` default to ``self.dde_maker``/``self.dte_maker``;
+        ``dde_warm_start_from`` (per-perturbation previous DDE dirs whose 1WF
+        files warm-start the DDE jobs) is forwarded to :func:`.generate_perts`.
         """
         return generate_perts(
             gsinput=static_job.output.input.abinit_input,
@@ -352,25 +325,11 @@ class DfptFlowMaker(Maker):
         """
         Build the MrgDdb and Anaddb jobs analyzing the DDB of a pert job.
 
-        Parameters
-        ----------
-        pert_job : Job
-            The ``generate_perts`` job whose DDE/DTE/phonon outputs are merged.
-        static_job : Job
-            The SCF job providing the structure for the Anaddb job.
-        makers : tuple
-            The (dde_maker, dte_maker, phonon_maker) used to build ``pert_job``;
-            only the non-None entries contribute DDB files to merge.
-        mrgddb_maker : .Maker or None
-            The MrgDdb maker to use. Defaults to ``self.mrgddb_maker``.
-        anaddb_maker : .Maker or None
-            The Anaddb maker to use. Defaults to ``self.anaddb_maker``.
-
-        Returns
-        -------
-        list
-            The MrgDdb job, followed by the Anaddb job if both makers are set
-            (and qpt_list is None). Empty if no mrgddb_maker is set.
+        ``makers`` is the (dde, dte, phonon) maker tuple used to build
+        ``pert_job``; only non-None entries contribute DDB files. The makers
+        default to ``self.mrgddb_maker``/``self.anaddb_maker``. Returns the
+        MrgDdb job followed by the Anaddb job (if set and qpt_list is None),
+        or an empty list if there is no MrgDdb maker.
         """
         mrgddb_maker = self.mrgddb_maker if mrgddb_maker is None else mrgddb_maker
         anaddb_maker = self.anaddb_maker if anaddb_maker is None else anaddb_maker

@@ -311,12 +311,10 @@ def generate_perts(
         Maker for DTE (mixed derivative) calculations. If None, DTE
         calculations are skipped.
     dde_warm_start_from : list or None
-        Optional list of previous DDE output directories, one per DDE
-        perturbation (same order as the DDE perturbations), whose 1WF files
-        are read by the DDE jobs as the initial guess (ABINIT RF restart,
-        get1wf/ird1wf mechanism). Requires the dde_maker's input set
-        generator to declare the corresponding ``dde:1WF`` dependency. Default
-        is None (no warm start).
+        Optional previous DDE output directories, one per DDE perturbation,
+        whose 1WF files warm-start the DDE jobs (ABINIT RF restart). The
+        dde_maker's generator must declare the matching ``dde:1WF`` dependency.
+        Default is None (no warm start).
 
     Returns
     -------

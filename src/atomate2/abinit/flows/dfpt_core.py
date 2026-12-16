@@ -81,16 +81,7 @@ class ShgFlowMaker(DfptFlowMaker):
     anaddb_maker: Maker | None = field(default_factory=AnaddbDfptDteMaker)
 
     def __post_init__(self) -> None:
-        """
-        Validate the SHG-specific configuration after the base validation.
-
-        Raises
-        ------
-        ValueError
-            If no dte_maker is provided: the DTE calculations are what
-            produce the SHG tensor, so they cannot be skipped (the base
-            validation then also requires the DDE and DDK makers).
-        """
+        """Run the base validation, then require a dte_maker (it produces chi-2)."""
         super().__post_init__()
         if self.dte_maker is None:
             raise ValueError(
@@ -146,30 +137,23 @@ class ShgFlowMaker(DfptFlowMaker):
 @dataclass
 class ShgScissorCombinedFlowMaker(ShgFlowMaker):
     """
-    Maker computing the SHG both without and with a scissor in a single flow.
+    Maker computing the SHG both without and with a scissor in one flow.
 
-    Same makers as :class:`ShgFlowMaker`, plus the scissor value. The
-    scheme-L scissor operator (``dfpt_sciss``) only modifies the
-    electric-field Sternheimer solves, so the SCF and DDK jobs are shared
-    by both branches of the flow. The flow is the usual no-scissor
-    :class:`ShgFlowMaker` flow (shared SCF and DDK, DDE, DTE, MrgDdb,
-    Anaddb), with a second chain grafted onto the no-scissor DDE
-    outputs: scissored DDE jobs, warm-started from the no-scissor DDE by
-    reading its 1WF files as the initial guess (ABINIT RF restart,
-    ``get1wf``/``ird1wf`` mechanism) and carrying ``dfpt_sciss``, then
-    their own DTE, MrgDdb and Anaddb.
-
-    The two DDBs are never merged: each branch has its own MrgDdb and
-    Anaddb jobs. The warm start only applies at the DDE level (the PEAD
-    DTE performs no iterative solve), so with the same ``tolwfr`` both
-    branches reproduce the standalone no-scissor and with-scissor flows,
-    with only the scissored DDE needing fewer iterations.
+    Same makers as :class:`ShgFlowMaker`, plus the scissor value. The flow
+    is the usual no-scissor SHG flow (shared SCF and DDK, DDE, DTE, MrgDdb,
+    Anaddb) with a second chain grafted onto the no-scissor DDE outputs:
+    scissored DDE jobs warm-started from the no-scissor DDE 1WF files
+    (ABINIT RF restart) and carrying ``dfpt_sciss``, then their own DTE,
+    MrgDdb and Anaddb. The two DDBs are never merged. Since the scissor only
+    modifies the E-field Sternheimer solves, both branches reproduce the
+    standalone flows with the same ``tolwfr``; only the scissored DDE needs
+    fewer iterations.
 
     Parameters
     ----------
     scissor : float
-        The scissor correction applied to the band gap in the scissored
-        branch, in eV.
+        Scissor correction applied to the band gap in the scissored branch,
+        in eV.
     """
 
     name: str = "DFPT Chi2 SHG with and without scissor"
@@ -183,6 +167,10 @@ class ShgScissorCombinedFlowMaker(ShgFlowMaker):
         """
         Create the combined no-scissor/with-scissor SHG flow.
 
+        The no-scissor branch uses the same helpers as
+        :meth:`DfptFlowMaker.make`; the scissored chain is a second
+        ``generate_perts`` job warm-started via ``dde_warm_start_from``.
+
         Parameters
         ----------
         structure : Structure or None
@@ -194,19 +182,8 @@ class ShgScissorCombinedFlowMaker(ShgFlowMaker):
         Returns
         -------
         Flow
-            A jobflow Flow computing the SHG both without and with the
-            scissor, with shared SCF and DDK jobs and two separate
+            A jobflow Flow with shared SCF/DDK jobs and two separate
             DDE/DTE/MrgDdb/Anaddb chains.
-
-        Notes
-        -----
-        The no-scissor branch is built with the same helpers as the standard
-        :meth:`DfptFlowMaker.make` flow (shared SCF and DDK jobs, DDE, DTE,
-        MrgDdb, Anaddb). On top of it, a second chain is appended: a scissored
-        DDE/DTE ``generate_perts`` flow whose DDE jobs are warm-started from
-        the no-scissor DDE 1WF files (via ``dde_warm_start_from``) and
-        carry ``dfpt_sciss``, closed by its own MrgDdb and Anaddb jobs. The
-        two DDBs are never merged.
         """
         # Shared SCF and DDK, then the usual no-scissor chain, both built with
         # the same helpers as the standard DfptFlowMaker.make flow
@@ -276,13 +253,12 @@ def shg_scissor_combined_flow(
     """
     Build the combined no-scissor/with-scissor SHG flow at run time.
 
-    Job wrapper around :meth:`ShgScissorCombinedFlowMaker.make` for the case
-    where the scissor is only known as the output of a previous job (e.g. the
-    band gap of an upstream band structure calculation). The arguments of a job are
-    resolved at run time, so ``structure`` and ``bandgap_high`` may be output
-    references of upstream jobs; the scissor is computed inside this job as
-    ``bandgap_high - bandgap_low`` (references do not support arithmetic at
-    flow construction time). Example:
+    Job wrapper around :meth:`ShgScissorCombinedFlowMaker.make` for when the
+    scissor is only known as the output of an upstream job (e.g. a band
+    structure band gap): job arguments are resolved at run time, so
+    ``structure`` and ``bandgap_high`` may be output references, and the
+    scissor ``bandgap_high - bandgap_low`` is computed inside this job
+    (references do not support arithmetic at construction time). Example:
 
     .. code-block:: python
 
@@ -301,17 +277,14 @@ def shg_scissor_combined_flow(
     Parameters
     ----------
     maker : ShgFlowMaker
-        The maker whose configuration is used to build the flow, converted to
-        a :class:`ShgScissorCombinedFlowMaker` with
-        ``scissor = bandgap_high - bandgap_low``.
+        Maker whose configuration is used; converted to a
+        :class:`ShgScissorCombinedFlowMaker` with the computed scissor.
     structure : Structure
-        A pymatgen Structure object (or the output of a previous job
-        providing one).
+        A pymatgen Structure object (or an upstream job output providing one).
     bandgap_high : float
-        The higher-level (e.g. GW) band gap, in eV (or the output of a
-        previous job providing one).
+        Higher-level (e.g. GW) band gap in eV (or an upstream job output).
     bandgap_low : float
-        The lower-level (e.g. LDA) reference band gap, in eV. Default is 0.0.
+        Lower-level (e.g. LDA) reference band gap in eV. Default is 0.0.
     restart_from : str or Path or None
         Path to a previous calculation directory to restart from.
 
