@@ -273,8 +273,8 @@ class ShgFlowMaker(DfptFlowMaker):
 def shg_scissor_combined_flow(
     maker: ShgFlowMaker,
     structure: Structure,
-    bandgap: float,
-    lda_bandgap: float = 0.0,
+    bandgap_high: float,
+    bandgap_low: float = 0.0,
     restart_from: str | Path | None = None,
 ) -> Response:
     """
@@ -283,10 +283,10 @@ def shg_scissor_combined_flow(
     Job wrapper around :meth:`ShgFlowMaker.make` for the case where the
     scissor is only known as the output of a previous job (e.g. the band gap
     of an upstream band structure calculation). The arguments of a job are
-    resolved at run time, so ``structure`` and ``bandgap`` may be output
+    resolved at run time, so ``structure`` and ``bandgap_high`` may be output
     references of upstream jobs; the scissor is computed inside this job as
-    ``bandgap - lda_bandgap`` (references do not support arithmetic at flow
-    construction time). Example:
+    ``bandgap_high - bandgap_low`` (references do not support arithmetic at
+    flow construction time). Example:
 
     .. code-block:: python
 
@@ -297,7 +297,7 @@ def shg_scissor_combined_flow(
                     ShgFlowMaker(),
                     bs_job.output.structure,
                     bs_job.output.bandgap,
-                    lda_bandgap=lda_gap,
+                    bandgap_low=lda_gap,
                 ),
             ]
         )
@@ -306,16 +306,15 @@ def shg_scissor_combined_flow(
     ----------
     maker : ShgFlowMaker
         The maker used to build the flow. Its ``scissor`` field is overridden
-        with ``bandgap - lda_bandgap``.
+        with ``bandgap_high - bandgap_low``.
     structure : Structure
         A pymatgen Structure object (or the output of a previous job
         providing one).
-    bandgap : float
-        The band gap to correct, in eV (or the output of a previous job
-        providing one).
-    lda_bandgap : float
-        The reference (e.g. LDA) band gap that the scissor corrects for,
-        in eV. Default is 0.0.
+    bandgap_high : float
+        The higher-level (e.g. GW) band gap, in eV (or the output of a
+        previous job providing one).
+    bandgap_low : float
+        The lower-level (e.g. LDA) reference band gap, in eV. Default is 0.0.
     restart_from : str or Path or None
         Path to a previous calculation directory to restart from.
 
@@ -324,7 +323,7 @@ def shg_scissor_combined_flow(
     Response
         A jobflow Response replacing this job with the combined flow.
     """
-    scissor = bandgap - lda_bandgap
+    scissor = bandgap_high - bandgap_low
     return Response(
         replace=replace(maker, scissor=scissor).make(
             structure=structure, restart_from=restart_from

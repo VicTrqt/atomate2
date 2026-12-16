@@ -288,7 +288,7 @@ def test_shg_flow_maker_with_scissor_combined(
 
     bs = bs_job(structure)
     wrapped = shg_scissor_combined_flow(
-        ShgFlowMaker(), bs.output.structure, bs.output.bandgap, lda_bandgap=0.6
+        ShgFlowMaker(), bs.output.structure, bs.output.bandgap, bandgap_low=0.6
     )
     assert bs.uuid in wrapped.input_uuids
 
