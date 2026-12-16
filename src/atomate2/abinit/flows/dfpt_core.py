@@ -122,47 +122,28 @@ class ShgFlowMaker(DfptFlowMaker):
             name="DFPT Chi2 SHG with scissor",
         )
 
-    @classmethod
-    def with_scissor_combined(cls, scissor: float) -> ShgScissorCombinedFlowMaker:
-        """
-        Create a maker computing the SHG with and without scissor in one flow.
-
-        The scheme-L scissor operator (``dfpt_sciss``) only modifies the
-        electric-field Sternheimer solves, so the SCF and DDK jobs are shared
-        by both branches of the flow. The flow is the usual no-scissor
-        :class:`ShgFlowMaker` flow (shared SCF and DDK, DDE, DTE, MrgDdb,
-        Anaddb), with a second chain grafted onto the no-scissor DDE
-        outputs: scissored DDE jobs, warm-started from the no-scissor DDE by
-        reading its 1WF files as the initial guess (ABINIT RF restart,
-        ``get1wf``/``ird1wf`` mechanism) and carrying ``dfpt_sciss``, then
-        their own DTE, MrgDdb and Anaddb.
-
-        The two DDBs are never merged: each branch has its own MrgDdb and
-        Anaddb jobs. The warm start only applies at the DDE level (the PEAD
-        DTE performs no iterative solve), so with the same ``tolwfr`` both
-        branches reproduce the standalone no-scissor and with-scissor flows,
-        with only the scissored DDE needing fewer iterations.
-
-        Parameters
-        ----------
-        scissor : float
-            The scissor correction to apply to the band gap, in eV.
-
-        Returns
-        -------
-        ShgScissorCombinedFlowMaker
-            A maker whose :meth:`make` builds the combined two-branch flow.
-        """
-        return ShgScissorCombinedFlowMaker(scissor=scissor)
-
 
 @dataclass
 class ShgScissorCombinedFlowMaker(ShgFlowMaker):
     """
     Maker computing the SHG both without and with a scissor in a single flow.
 
-    Same makers as :class:`ShgFlowMaker`, plus the scissor value. See
-    :meth:`ShgFlowMaker.with_scissor_combined` for the structure of the flow.
+    Same makers as :class:`ShgFlowMaker`, plus the scissor value. The
+    scheme-L scissor operator (``dfpt_sciss``) only modifies the
+    electric-field Sternheimer solves, so the SCF and DDK jobs are shared
+    by both branches of the flow. The flow is the usual no-scissor
+    :class:`ShgFlowMaker` flow (shared SCF and DDK, DDE, DTE, MrgDdb,
+    Anaddb), with a second chain grafted onto the no-scissor DDE
+    outputs: scissored DDE jobs, warm-started from the no-scissor DDE by
+    reading its 1WF files as the initial guess (ABINIT RF restart,
+    ``get1wf``/``ird1wf`` mechanism) and carrying ``dfpt_sciss``, then
+    their own DTE, MrgDdb and Anaddb.
+
+    The two DDBs are never merged: each branch has its own MrgDdb and
+    Anaddb jobs. The warm start only applies at the DDE level (the PEAD
+    DTE performs no iterative solve), so with the same ``tolwfr`` both
+    branches reproduce the standalone no-scissor and with-scissor flows,
+    with only the scissored DDE needing fewer iterations.
 
     Parameters
     ----------

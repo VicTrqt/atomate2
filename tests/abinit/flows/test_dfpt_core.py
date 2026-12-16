@@ -91,7 +91,7 @@ def test_run_silicon_carbide_shg_scissor_combined(
     """
     Test the combined no-scissor/with-scissor SHG flow end to end with mocked outputs.
 
-    This test runs the flow built by ``ShgFlowMaker.with_scissor_combined``
+    This test runs the flow built by ``ShgScissorCombinedFlowMaker``
     locally with mocked ABINIT/MrgDdb/Anaddb runs. A scissor of 0.0 is used so
     that the scissored branch is physically identical to the no-scissor one and
     its reference outputs can be shared; the scissored-branch reference inputs
@@ -171,7 +171,7 @@ def test_shg_flow_maker_with_scissor_combined(
     """
     Test the structure of the combined no-scissor/with-scissor SHG flow.
 
-    This test builds the flow returned by ``ShgFlowMaker.with_scissor_combined``
+    This test builds the flow built by ``ShgScissorCombinedFlowMaker``
     and checks its structure without running ABINIT. It asserts that the
     no-scissor branch is the usual ShgFlowMaker flow with the SCF and DDK jobs
     shared by both branches, that the scissored chain is warm-started from the
@@ -194,7 +194,11 @@ def test_shg_flow_maker_with_scissor_combined(
     from jobflow import job as jobflow_job
     from pymatgen.core.structure import Structure
 
-    from atomate2.abinit.flows.dfpt_core import ShgFlowMaker, shg_scissor_combined_flow
+    from atomate2.abinit.flows.dfpt_core import (
+        ShgFlowMaker,
+        ShgScissorCombinedFlowMaker,
+        shg_scissor_combined_flow,
+    )
     from atomate2.abinit.jobs.core import StaticMaker
     from atomate2.abinit.sets.core import ShgStaticSetGenerator
 
@@ -220,7 +224,7 @@ def test_shg_flow_maker_with_scissor_combined(
             },
         )
     )
-    maker = replace(ShgFlowMaker.with_scissor_combined(1.0), static_maker=static_maker)
+    maker = replace(ShgScissorCombinedFlowMaker(scissor=1.0), static_maker=static_maker)
     assert maker.scissor == 1.0
     flow = maker.make(structure)
     assert isinstance(flow, Flow)
