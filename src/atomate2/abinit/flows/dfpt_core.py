@@ -2,15 +2,13 @@
 
 from __future__ import annotations
 
-import itertools
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 import abipy.core.abinit_units as abu
 from abipy.abio.input_tags import DDE
-from jobflow import Flow
+from jobflow import Flow, Response, job
 
 from atomate2.abinit.flows.dfpt_base import DfptFlowMaker
 from atomate2.abinit.jobs.anaddb import AnaddbDfptDteMaker, AnaddbPhBandsDOSMaker
@@ -21,18 +19,19 @@ from atomate2.abinit.jobs.response import (
     DdkMaker,
     DteMaker,
     PhononResponseMaker,
-    get_jobs,
+    generate_perts,
 )
-from atomate2.abinit.powerups import update_user_abinit_settings
 from atomate2.abinit.sets.core import PhononsStaticSetGenerator, ShgStaticSetGenerator
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from jobflow import Maker
     from pymatgen.core.structure import Structure
 
     from atomate2.abinit.jobs.base import BaseAbinitMaker
 
-__all__ = ["PhononMaker", "ShgFlowMaker"]
+__all__ = ["PhononMaker", "ShgFlowMaker", "shg_scissor_combined_flow"]
 
 
 @dataclass
@@ -132,16 +131,13 @@ class ShgFlowMaker(DfptFlowMaker):
 
         The scheme-L scissor operator (``dfpt_sciss``) only modifies the
         electric-field Sternheimer solves, so the SCF and DDK jobs are shared
-        by both branches of the flow. The flow is organized as:
-
-        - a shared SCF job followed by the shared DDK jobs,
-        - the DDE jobs without scissor,
-        - then, in parallel, the no-scissor chain (DTE reading the DDE 1WF/1DEN
-          files, MrgDdb, Anaddb) and the scissored DDE jobs, which are
-          warm-started from the no-scissor DDE by reading its 1WF files as the
-          initial guess (ABINIT RF restart, ``get1wf``/``ird1wf`` mechanism)
-          and carry ``dfpt_sciss``,
-        - finally the scissored chain with its own DTE, MrgDdb and Anaddb.
+        by both branches of the flow. The flow is the usual no-scissor
+        :class:`ShgFlowMaker` flow (shared SCF and DDK, DDE, DTE, MrgDdb,
+        Anaddb), with a second chain grafted onto the no-scissor DDE
+        outputs: scissored DDE jobs, warm-started from the no-scissor DDE by
+        reading its 1WF files as the initial guess (ABINIT RF restart,
+        ``get1wf``/``ird1wf`` mechanism) and carrying ``dfpt_sciss``, then
+        their own DTE, MrgDdb and Anaddb.
 
         The two DDBs are never merged: each branch has its own MrgDdb and
         Anaddb jobs. The warm start only applies at the DDE level (the PEAD
@@ -201,13 +197,15 @@ class ShgFlowMaker(DfptFlowMaker):
         restart_from: str | Path | None = None,
     ) -> Flow:
         """
-        Build the combined flow computing the SHG with and without scissor.
+        Build the combined flow by grafting a scissored chain onto the usual flow.
 
-        See :meth:`with_scissor_combined` for the structure of the flow. The
-        scissored DDE jobs read the 1WF files of the corresponding no-scissor
-        DDE job (ABINIT RF restart) and are the only jobs carrying
-        ``dfpt_sciss``. Each branch is closed by its own MrgDdb and Anaddb
-        jobs, so the two DDBs are never merged.
+        The no-scissor branch is the standard :meth:`DfptFlowMaker.make`
+        flow, built unchanged (shared SCF and DDK jobs, DDE, DTE, MrgDdb,
+        Anaddb). On top of it, a second chain is appended: a scissored
+        DDE/DTE ``generate_perts`` flow whose DDE jobs are warm-started from
+        the no-scissor DDE 1WF files (via ``dde_warm_start_from``) and
+        carry ``dfpt_sciss``, closed by its own MrgDdb and Anaddb jobs. The
+        two DDBs are never merged.
         """
         if not (self.ddk_maker and self.dde_maker and self.dte_maker):
             raise ValueError(
@@ -215,87 +213,20 @@ class ShgFlowMaker(DfptFlowMaker):
                 "dte_maker to be provided."
             )
 
-        jobs = []
-        static_job = self.static_maker.make(
-            structure=structure, restart_from=restart_from
+        # The usual no-scissor SHG flow, built by the parent class
+        base_flow = super().make(structure=structure, restart_from=restart_from)
+        static_job = base_flow.jobs[0]
+        ddk_calcs = base_flow.jobs[1]
+        pert_plain = next(
+            job
+            for job in base_flow.jobs
+            if getattr(getattr(job, "function", None), "__name__", None)
+            == "generate_perts"
         )
-        jobs.append(static_job)
-        scf_output = static_job.output.dir_name
 
-        # Shared DDK jobs: the scissor only acts on the E-field
-        # Sternheimer solves, not on the DDK calculations.
-        perturbations = [{"idir": 1}, {"idir": 2}, {"idir": 3}]
-        ddk_jobs = []
-        outputs: dict[str, list] = {"dirs": []}
-        for ipert, pert in enumerate(perturbations):
-            ddk_job = self.ddk_maker.make(
-                perturbation=pert,
-                prev_outputs=scf_output,
-            )
-            ddk_job.append_name(f" - {ipert + 1}/{len(perturbations)}", dynamic=False)
-            ddk_jobs.append(ddk_job)
-            outputs["dirs"].append(ddk_job.output.dir_name)
-        ddk_calcs = Flow(ddk_jobs, outputs)
-        jobs.append(ddk_calcs)
-        ddk_dirs = ddk_calcs.output["dirs"]
-
-        # Ground-state input used to generate the perturbation list
-        gsinput = self.static_maker.input_set_generator.get_input_set(
-            structure=structure, restart_from=restart_from
-        ).abinit_input
-        gsinput = gsinput.deepcopy()
-        gsinput.pop_vars(["autoparal"])
-        gsinput.pop_par_vars(all=True)
-
-        # DDE without scissor (use_dde_sym is always False here, as required
-        # for DTE calculations)
-        dde_perts = [{"idir": 1}, {"idir": 2}, {"idir": 3}]
-        dde_prev = [scf_output, *ddk_dirs]
-        dde_jobs = get_jobs(dde_perts, rf_maker=self.dde_maker, prev_outputs=dde_prev)
-        # prtwf=1 so that the DTE and the scissored DDE can read the 1WF files
-        dde_jobs = [update_user_abinit_settings(j, {"prtwf": 1}) for j in dde_jobs]
-        dde_dirs = [j.output.dir_name for j in dde_jobs]
-        jobs.extend(dde_jobs)
-
-        # DTE perturbations, shared by both branches
-        dte_perts = gsinput.abiget_irred_dteperts(
-            phonon_pert=False, workdir=Path.cwd() / "dte"
-        )
-        if self.dte_skip_permutations:
-            perts_to_skip: list = []
-            reduced_perts = []
-            for pert in dte_perts:
-                p = (
-                    (pert.i1pert, pert.i1dir),
-                    (pert.i2pert, pert.i2dir),
-                    (pert.i3pert, pert.i3dir),
-                )
-                if p not in perts_to_skip:
-                    reduced_perts.append(pert)
-                    perts_to_skip.extend(itertools.permutations(p))
-            dte_perts = reduced_perts
-
-        # No-scissor chain: DTE reading the no-scissor DDE 1WF/1DEN files,
-        # then MrgDdb and Anaddb on the merged DDB
-        dte_jobs = get_jobs(
-            dte_perts, rf_maker=self.dte_maker, prev_outputs=[scf_output, *dde_dirs]
-        )
-        dte_dirs = [j.output.dir_name for j in dte_jobs]
-        jobs.extend(dte_jobs)
-        if self.mrgddb_maker:
-            mrgddb_job = self.mrgddb_maker.make(prev_outputs=[dde_dirs, dte_dirs])
-            jobs.append(mrgddb_job)
-            if self.anaddb_maker:
-                jobs.append(
-                    self.anaddb_maker.make(
-                        structure=static_job.output.structure,
-                        prev_outputs=mrgddb_job.output.dir_name,
-                    )
-                )
-
-        # Scissored DDE, warm-started from the no-scissor DDE of the same
-        # direction by reading its 1WF files (get1wf/ird1wf RF restart) and
-        # carrying dfpt_sciss
+        # Scissored DDE maker: same as the no-scissor one, plus dfpt_sciss
+        # and the dde:1WF dependency used to read the no-scissor DDE 1WF
+        # files as the initial guess (ABINIT RF restart)
         sciss_dde_maker = deepcopy(self.dde_maker)
         sciss_dde_maker.name = "DDE calculation (scissor)"
         sciss_gen = sciss_dde_maker.input_set_generator
@@ -304,43 +235,114 @@ class ShgFlowMaker(DfptFlowMaker):
             "dfpt_sciss": self.scissor * abu.eV_Ha,
         }
         sciss_gen.prev_outputs_deps = (*sciss_gen.prev_outputs_deps, f"{DDE}:1WF")
-        sciss_dde_prev = [[*dde_prev, dde_dir] for dde_dir in dde_dirs]
-        sciss_dde_jobs = get_jobs(
-            dde_perts, rf_maker=sciss_dde_maker, prev_outputs=sciss_dde_prev
-        )
-        sciss_dde_jobs = [
-            update_user_abinit_settings(j, {"prtwf": 1}) for j in sciss_dde_jobs
-        ]
-        sciss_dde_dirs = [j.output.dir_name for j in sciss_dde_jobs]
-        jobs.extend(sciss_dde_jobs)
-
-        # Scissored chain: its own DTE, MrgDdb and Anaddb jobs. The scissored
-        # DDB is never merged with the no-scissor one.
         sciss_dte_maker = deepcopy(self.dte_maker)
         sciss_dte_maker.name = "DTE calculation (scissor)"
-        sciss_dte_jobs = get_jobs(
-            dte_perts,
-            rf_maker=sciss_dte_maker,
-            prev_outputs=[scf_output, *sciss_dde_dirs],
+
+        # Scissored DDE + DTE chain, warm-started from the no-scissor DDE
+        # (still linked to the shared SCF and DDK outputs). The dependency
+        # on pert_plain creates the warm-start edge in the flow graph.
+        pert_sciss = generate_perts(
+            gsinput=static_job.output.input.abinit_input,
+            scf_output=static_job.output.dir_name,
+            ddk_output=ddk_calcs.output["dirs"],
+            skip_dte_permutations=self.dte_skip_permutations,
+            use_dde_symmetries=self.use_dde_sym,
+            ngqpt=self.ngqpt,
+            qptopt=self.qptopt,
+            qpt_list=self.qpt_list,
+            user_qpoints_settings=self.user_qpoints_settings,
+            dde_maker=sciss_dde_maker,
+            dte_maker=sciss_dte_maker,
+            dde_warm_start_from=pert_plain.output["dirs"]["dde"],
         )
-        sciss_dte_dirs = [j.output.dir_name for j in sciss_dte_jobs]
-        jobs.extend(sciss_dte_jobs)
+        pert_sciss.append_name(" (scissor)", dynamic=False)
+
+        jobs: list = [base_flow, pert_sciss]
+
+        # The scissored chain gets its own MrgDdb and Anaddb jobs, so that the
+        # scissored DDB is never merged with the no-scissor one
         if self.mrgddb_maker:
-            sciss_mrgddb_maker = replace(self.mrgddb_maker, name="Merge DDB (scissor)")
-            sciss_mrgddb_job = sciss_mrgddb_maker.make(
-                prev_outputs=[sciss_dde_dirs, sciss_dte_dirs]
+            sciss_mrgddb_job = replace(
+                self.mrgddb_maker, name="Merge DDB (scissor)"
+            ).make(
+                prev_outputs=[
+                    pert_sciss.output["dirs"]["dde"],
+                    pert_sciss.output["dirs"]["dte"],
+                ]
             )
             jobs.append(sciss_mrgddb_job)
             if self.anaddb_maker:
-                sciss_anaddb_maker = replace(self.anaddb_maker, name="Anaddb (scissor)")
                 jobs.append(
-                    sciss_anaddb_maker.make(
+                    replace(self.anaddb_maker, name="Anaddb (scissor)").make(
                         structure=static_job.output.structure,
                         prev_outputs=sciss_mrgddb_job.output.dir_name,
                     )
                 )
 
         return Flow(jobs, output=[j.output for j in jobs], name=self.name)
+
+
+@job
+def shg_scissor_combined_flow(
+    maker: ShgFlowMaker,
+    structure: Structure,
+    bandgap: float,
+    lda_bandgap: float = 0.0,
+    restart_from: str | Path | None = None,
+) -> Response:
+    """
+    Build the combined no-scissor/with-scissor SHG flow at run time.
+
+    Job wrapper around :meth:`ShgFlowMaker.make` for the case where the
+    scissor is only known as the output of a previous job (e.g. the band gap
+    of an upstream band structure calculation). The arguments of a job are
+    resolved at run time, so ``structure`` and ``bandgap`` may be output
+    references of upstream jobs; the scissor is computed inside this job as
+    ``bandgap - lda_bandgap`` (references do not support arithmetic at flow
+    construction time). Example:
+
+    .. code-block:: python
+
+        flow = Flow(
+            [
+                bs_job,
+                shg_scissor_combined_flow(
+                    ShgFlowMaker(),
+                    bs_job.output.structure,
+                    bs_job.output.bandgap,
+                    lda_bandgap=lda_gap,
+                ),
+            ]
+        )
+
+    Parameters
+    ----------
+    maker : ShgFlowMaker
+        The maker used to build the flow. Its ``scissor`` field is overridden
+        with ``bandgap - lda_bandgap``.
+    structure : Structure
+        A pymatgen Structure object (or the output of a previous job
+        providing one).
+    bandgap : float
+        The band gap to correct, in eV (or the output of a previous job
+        providing one).
+    lda_bandgap : float
+        The reference (e.g. LDA) band gap that the scissor corrects for,
+        in eV. Default is 0.0.
+    restart_from : str or Path or None
+        Path to a previous calculation directory to restart from.
+
+    Returns
+    -------
+    Response
+        A jobflow Response replacing this job with the combined flow.
+    """
+    scissor = bandgap - lda_bandgap
+    return Response(
+        replace=replace(maker, scissor=scissor).make(
+            structure=structure, restart_from=restart_from
+        )
+    )
 
 
 @dataclass

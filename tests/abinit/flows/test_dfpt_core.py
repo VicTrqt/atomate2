@@ -87,7 +87,6 @@ def test_run_silicon_carbide_shg_scissor_combined(
     mock_anaddb: Callable,
     abinit_test_dir: Path,
     clean_dir: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
     Test the combined no-scissor/with-scissor SHG flow end to end with mocked outputs.
@@ -113,17 +112,12 @@ def test_run_silicon_carbide_shg_scissor_combined(
         Path to the ABINIT test directory.
     clean_dir
         Fixture to provide a clean working directory.
-    monkeypatch
-        Fixture to patch the abipy abiget helper used at flow-construction
-        time with the recorded reference result.
     """
-    from abipy.abio.inputs import AbinitInput
     from jobflow import run_locally
     from monty.serialization import loadfn
     from pymatgen.core.structure import Structure
 
     from atomate2.abinit.schemas.anaddb import AnaddbTaskDoc
-    from atomate2.utils.testing.abinit import load_abiget_result
 
     test_dir = (
         abinit_test_dir
@@ -137,28 +131,6 @@ def test_run_silicon_carbide_shg_scissor_combined(
     maker = maker_info["maker"]
     ref_paths = loadfn(test_dir / "ref_paths.json.gz")
 
-    # Replay the recorded DTE perturbations instead of running abiget: the
-    # combined flow builds the DDE/DTE jobs at construction time, so there is
-    # no generate_perts job in which the mock could replay them
-    abiget_ref = loadfn(
-        abinit_test_dir
-        / "flows"
-        / "dfpt_core"
-        / "ShgFlowMaker"
-        / "silicon_carbide_shg"
-        / "generate_perts"
-        / "1"
-        / "abiget.json.gz"
-    )
-    dte_perts = load_abiget_result(
-        "abiget_irred_dteperts", abiget_ref["abiget_irred_dteperts"]["default"]
-    )
-    monkeypatch.setattr(
-        AbinitInput,
-        "abiget_irred_dteperts",
-        lambda _self, *_args, **_kwargs: dte_perts,
-    )
-
     # Setup mock fixtures with reference paths
     mock_abinit(ref_paths)
     mock_mrgddb(ref_paths)
@@ -170,14 +142,20 @@ def test_run_silicon_carbide_shg_scissor_combined(
         flow_or_job, create_folders=True, ensure_success=True, raise_immediately=True
     )
 
-    # Validate the number of jobs executed
-    # Expected: 1 SCF + 3 DDK + 3 DDE + 3 scissored DDE + 4 DTE + 4 scissored
-    # DTE + 1 mrgddb + 1 scissored mrgddb + 1 anaddb + 1 scissored anaddb
-    assert len(responses) == 22
+    # Validate the number of job responses
+    # Expected: 1 SCF + 3 DDK + 2 generate_perts (2 responses each) + 3 DDE
+    # + 3 scissored DDE + 4 DTE + 4 scissored DTE + 1 mrgddb + 1 scissored
+    # mrgddb + 1 anaddb + 1 scissored anaddb
+    assert len(responses) == 24
 
     # Verify each job in the flow and that both branches produced an Anaddb doc
     anaddb_outputs = []
     for job, _ in flow_or_job.iterflow():
+        if job.name.startswith("generate_perts"):
+            # List of 2 objects: the first is the flow that replaces the job
+            # and the second is the output associated to the flow
+            assert len(responses[job.uuid]) == 2
+            continue
         assert len(responses[job.uuid]) == 1
         if job.name.startswith("Anaddb"):
             output = responses[job.uuid][1].output
@@ -189,20 +167,19 @@ def test_run_silicon_carbide_shg_scissor_combined(
 def test_shg_flow_maker_with_scissor_combined(
     abinit_test_dir: Path,
     clean_dir: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
-    Test the combined no-scissor/with-scissor SHG flow of ShgFlowMaker.
+    Test the structure of the combined no-scissor/with-scissor SHG flow.
 
-    This test builds the flow returned by
-    ``ShgFlowMaker.with_scissor_combined`` and checks its structure without
-    running ABINIT (the DTE perturbations are replayed from the recorded
-    abiget reference data of the silicon carbide SHG test). It asserts that
-    the SCF and DDK jobs are shared by both branches, that the scissored DDE
-    jobs are warm-started from the no-scissor DDE ones through the 1WF
-    (get1wf/ird1wf) dependency edge, that ``dfpt_sciss`` appears only in the
-    scissored branch, and that the two branches keep separate DDE/DTE/MrgDdb/
-    Anaddb chains so that the two DDBs are never merged.
+    This test builds the flow returned by ``ShgFlowMaker.with_scissor_combined``
+    and checks its structure without running ABINIT. It asserts that the
+    no-scissor branch is the usual ShgFlowMaker flow with the SCF and DDK jobs
+    shared by both branches, that the scissored chain is warm-started from the
+    no-scissor DDE through the 1WF (get1wf/ird1wf) dependency edge, that
+    ``dfpt_sciss`` appears only in the scissored branch, and that the two
+    branches keep separate MrgDdb/Anaddb chains so that the two DDBs are never
+    merged. It also checks that the ``shg_scissor_combined_flow`` job wrapper
+    accepts the structure and band gap as outputs of an upstream job.
 
     Parameters
     ----------
@@ -210,37 +187,21 @@ def test_shg_flow_maker_with_scissor_combined(
         Path to the ABINIT test directory.
     clean_dir
         Fixture to provide a clean working directory.
-    monkeypatch
-        Fixture to patch the abipy abiget helper used at flow-construction
-        time with the recorded reference result.
     """
     import abipy.core.abinit_units as abu
     from abipy.abio.input_tags import DDE
-    from abipy.abio.inputs import AbinitInput
     from jobflow import Flow
-    from monty.serialization import loadfn
+    from jobflow import job as jobflow_job
     from pymatgen.core.structure import Structure
 
-    from atomate2.abinit.flows.dfpt_core import ShgFlowMaker
+    from atomate2.abinit.flows.dfpt_core import ShgFlowMaker, shg_scissor_combined_flow
     from atomate2.abinit.jobs.core import StaticMaker
     from atomate2.abinit.sets.core import ShgStaticSetGenerator
-    from atomate2.utils.testing.abinit import load_abiget_result
 
     test_dir = (
         abinit_test_dir / "flows" / "dfpt_core" / "ShgFlowMaker" / "silicon_carbide_shg"
     )
     structure = Structure.from_file(test_dir / "initial_structure.json.gz")
-
-    # Replay the recorded DTE perturbations instead of running abiget
-    abiget_ref = loadfn(test_dir / "generate_perts" / "1" / "abiget.json.gz")
-    dte_perts = load_abiget_result(
-        "abiget_irred_dteperts", abiget_ref["abiget_irred_dteperts"]["default"]
-    )
-    monkeypatch.setattr(
-        AbinitInput,
-        "abiget_irred_dteperts",
-        lambda _self, *_args, **_kwargs: dte_perts,
-    )
 
     # Same laptop-sized static setup as the recorded silicon carbide SHG test
     static_maker = StaticMaker(
@@ -267,53 +228,46 @@ def test_shg_flow_maker_with_scissor_combined(
     jobs = [job for job, _ in flow.iterflow()]
     names = [job.name for job in jobs]
 
-    # Shared jobs appear only once; each branch has its own DDE, DTE, MrgDdb
-    # and Anaddb jobs
+    # Shared jobs appear only once; the scissored chain adds its own
+    # generate_perts, MrgDdb and Anaddb on top of the usual flow
     assert names.count("Scf calculation") == 1
     assert sum(n.startswith("DDK calculation -") for n in names) == 3
-    dde_jobs = [j for j in jobs if j.name.startswith("DDE calculation -")]
-    sciss_dde_jobs = [j for j in jobs if j.name.startswith("DDE calculation (scissor)")]
-    dte_jobs = [j for j in jobs if j.name.startswith("DTE calculation -")]
-    sciss_dte_jobs = [j for j in jobs if j.name.startswith("DTE calculation (scissor)")]
-    assert len(dde_jobs) == len(sciss_dde_jobs) == 3
-    assert len(dte_jobs) == len(sciss_dte_jobs) == 4
+    pert_jobs = [j for j in jobs if j.name.startswith("generate_perts")]
+    assert {j.name for j in pert_jobs} == {"generate_perts", "generate_perts (scissor)"}
     mrgddb_jobs = [j for j in jobs if j.name.startswith("Merge DDB")]
     anaddb_jobs = [j for j in jobs if j.name.startswith("Anaddb")]
     assert {j.name for j in mrgddb_jobs} == {"Merge DDB", "Merge DDB (scissor)"}
     assert {j.name for j in anaddb_jobs} == {"Anaddb", "Anaddb (scissor)"}
-    assert len(jobs) == 22
 
-    # dfpt_sciss is set only in the scissored DDE branch
-    for job in jobs:
-        generator = getattr(job.maker, "input_set_generator", None)
-        settings = getattr(generator, "user_abinit_settings", None) or {}
-        is_sciss_dde = job.name.startswith("DDE calculation (scissor)")
-        assert ("dfpt_sciss" in settings) == is_sciss_dde, job.name
-        if is_sciss_dde:
-            assert settings["dfpt_sciss"] == pytest.approx(1.0 * abu.eV_Ha)
+    pert_plain = next(j for j in pert_jobs if j.name == "generate_perts")
+    pert_sciss = next(j for j in pert_jobs if j.name == "generate_perts (scissor)")
+    plain_kw = pert_plain.as_dict()["function_kwargs"]
+    sciss_kw = pert_sciss.as_dict()["function_kwargs"]
 
-    # get1wf (RF restart) edge: the scissored DDE jobs depend on the
-    # no-scissor DDE 1WF files only, through the DDE:1WF dependency
+    # dfpt_sciss and the 1WF warm-start dependency only in the scissored branch
     dde_1wf_dep = f"{DDE}:1WF"
-    for job in dde_jobs:
-        assert dde_1wf_dep not in job.maker.input_set_generator.prev_outputs_deps
-    dde_uuids = {job.name: job.uuid for job in dde_jobs}
-    for job in sciss_dde_jobs:
-        assert dde_1wf_dep in job.maker.input_set_generator.prev_outputs_deps
-        # the scissored DDE of direction i reads the 1WF of the no-scissor
-        # DDE of the same direction
-        suffix = job.name.rsplit(" - ", maxsplit=1)[1]
-        assert dde_uuids[f"DDE calculation - {suffix}"] in job.input_uuids
+    plain_gen = plain_kw["dde_maker"]["input_set_generator"]
+    assert "dfpt_sciss" not in plain_gen["user_abinit_settings"]
+    assert dde_1wf_dep not in plain_gen["prev_outputs_deps"]
+    sciss_gen = sciss_kw["dde_maker"]["input_set_generator"]
+    assert sciss_gen["user_abinit_settings"]["dfpt_sciss"] == pytest.approx(
+        1.0 * abu.eV_Ha
+    )
+    assert dde_1wf_dep in sciss_gen["prev_outputs_deps"]
+    # the warm start points at the no-scissor DDE dirs of pert_plain
+    # (one per direction): get1wf (RF restart) edge pert_plain -> pert_sciss
+    assert sciss_kw["dde_warm_start_from"]["uuid"] == pert_plain.uuid
+    assert pert_plain.uuid in pert_sciss.input_uuids
 
     # The two branches keep separate chains and the two DDBs are never merged:
-    # each MrgDdb only sees the DDE/DTE jobs of its own branch, and each
-    # Anaddb only sees the MrgDdb of its own branch
-    branch_uuids = {
-        "Merge DDB": {j.uuid for j in dde_jobs + dte_jobs},
-        "Merge DDB (scissor)": {j.uuid for j in sciss_dde_jobs + sciss_dte_jobs},
+    # each MrgDdb only sees its own branch's perturbation job, and each Anaddb
+    # only sees the MrgDdb of its own branch
+    assert set(next(j for j in mrgddb_jobs if j.name == "Merge DDB").input_uuids) == {
+        pert_plain.uuid
     }
-    for job in mrgddb_jobs:
-        assert set(job.input_uuids) == branch_uuids[job.name]
+    assert set(
+        next(j for j in mrgddb_jobs if j.name == "Merge DDB (scissor)").input_uuids
+    ) == {pert_sciss.uuid}
     scf_uuid = next(j.uuid for j in jobs if j.name == "Scf calculation")
     for job in anaddb_jobs:
         mrgddb_name = job.name.replace("Anaddb", "Merge DDB")
@@ -322,9 +276,21 @@ def test_shg_flow_maker_with_scissor_combined(
         assert set(job.input_uuids) == {mrgddb_uuid, scf_uuid}
     for job in jobs:
         inputs = set(job.input_uuids)
-        in_plain = inputs & branch_uuids["Merge DDB"]
-        in_sciss = inputs & branch_uuids["Merge DDB (scissor)"]
+        in_plain = {pert_plain.uuid} & inputs
+        in_sciss = {pert_sciss.uuid} & inputs
         assert not (in_plain and in_sciss), f"job {job.name} depends on both branches"
+
+    # The job wrapper takes the structure and band gap as upstream job
+    # outputs (resolved at run time, where the scissor is computed)
+    @jobflow_job
+    def bs_job(struct):
+        return {"bandgap": 1.1, "structure": struct}
+
+    bs = bs_job(structure)
+    wrapped = shg_scissor_combined_flow(
+        ShgFlowMaker(), bs.output.structure, bs.output.bandgap, lda_bandgap=0.6
+    )
+    assert bs.uuid in wrapped.input_uuids
 
 
 def test_run_si_phonon_band_structure(
