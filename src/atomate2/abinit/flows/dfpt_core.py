@@ -62,7 +62,9 @@ class ShgFlowMaker(DfptFlowMaker):
     dde_maker : .BaseAbinitMaker
         The maker for DDE calculations. Defaults to DdeMaker.
     dte_maker : .BaseAbinitMaker
-        The maker for DTE calculations. Defaults to DteMaker.
+        The maker for DTE calculations. Defaults to DteMaker. Required: the
+        DTE is what produces the SHG (chi-2) tensor (DDE and DDK are then
+        required as well, as enforced by :meth:`DfptFlowMaker.__post_init__`).
     anaddb_maker : .Maker or None
         The maker to analyze the merged DDB with ANADDB. Defaults to
         AnaddbDfptDteMaker.
@@ -77,6 +79,24 @@ class ShgFlowMaker(DfptFlowMaker):
     dde_maker: BaseAbinitMaker = field(default_factory=DdeMaker)
     dte_maker: BaseAbinitMaker = field(default_factory=DteMaker)
     anaddb_maker: Maker | None = field(default_factory=AnaddbDfptDteMaker)
+
+    def __post_init__(self) -> None:
+        """
+        Validate the SHG-specific configuration after the base validation.
+
+        Raises
+        ------
+        ValueError
+            If no dte_maker is provided: the DTE calculations are what
+            produce the SHG tensor, so they cannot be skipped (the base
+            validation then also requires the DDE and DDK makers).
+        """
+        super().__post_init__()
+        if self.dte_maker is None:
+            raise ValueError(
+                "ShgFlowMaker requires a dte_maker: the DTE calculations are "
+                "what produce the SHG (chi-2) tensor."
+            )
 
     @classmethod
     def with_scissor(cls, scissor: float) -> ShgFlowMaker:
@@ -188,12 +208,6 @@ class ShgScissorCombinedFlowMaker(ShgFlowMaker):
         carry ``dfpt_sciss``, closed by its own MrgDdb and Anaddb jobs. The
         two DDBs are never merged.
         """
-        if not (self.ddk_maker and self.dde_maker and self.dte_maker):
-            raise ValueError(
-                "The combined scissor flow requires ddk_maker, dde_maker and "
-                "dte_maker to be provided."
-            )
-
         # Shared SCF and DDK, then the usual no-scissor chain, both built with
         # the same helpers as the standard DfptFlowMaker.make flow
         static_job, ddk_calcs = self._make_scf_and_ddk(

@@ -1,12 +1,25 @@
 import pytest
 
 from atomate2.abinit.flows.dfpt_base import DfptFlowMaker
-from atomate2.abinit.flows.dfpt_core import PhononMaker
+from atomate2.abinit.flows.dfpt_core import (
+    PhononMaker,
+    ShgFlowMaker,
+    ShgScissorCombinedFlowMaker,
+)
 
 
 def test_dfpt_flow_requires_a_perturbation_maker():
     with pytest.raises(ValueError, match="At least one of dde_maker, phonon_maker"):
         DfptFlowMaker()
+
+
+def test_shg_maker_requires_dte():
+    ShgFlowMaker()  # defaults are valid
+    ShgScissorCombinedFlowMaker(scissor=0.5)  # subclass inherits the validation
+    with pytest.raises(ValueError, match="requires a dte_maker"):
+        ShgFlowMaker(dte_maker=None)
+    with pytest.raises(ValueError, match="requires a dte_maker"):
+        ShgScissorCombinedFlowMaker(dte_maker=None)
 
 
 def test_phonon_maker_runs_base_validation():
