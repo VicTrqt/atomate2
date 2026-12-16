@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 from abipy.abio.factories import scf_for_phonons
-from jobflow import Flow, Maker
+from jobflow import Flow, Job, Maker
 
 from atomate2.abinit.jobs.core import StaticMaker
 from atomate2.abinit.jobs.mrgddb import MrgddbMaker
@@ -205,12 +205,73 @@ class DfptFlowMaker(Maker):
             including the static job, perturbation jobs, and optional
             merge/analysis jobs.
         """
-        jobs = []
+        static_job, ddk_calcs = self._make_scf_and_ddk(
+            structure=structure, restart_from=restart_from
+        )
+        pert_jobs_generator = self._make_pert_job(static_job, ddk_calcs)
+
+        jobs = [static_job]
+        if ddk_calcs is not None:
+            jobs.append(ddk_calcs)
+        jobs.append(pert_jobs_generator)
+        jobs.extend(
+            self._make_mrgddb_anaddb(
+                pert_jobs_generator,
+                static_job,
+                makers=(self.dde_maker, self.dte_maker, self.phonon_maker),
+            )
+        )
+
+        if self.mrgdv_maker:
+            # merge the DDE and Phonon POT files.
+            prev_outputs = []
+            if ddk_calcs is not None:
+                prev_outputs.extend(ddk_calcs.output["dirs"])
+            prev_outputs = prev_outputs + [
+                pert_jobs_generator.output["dirs"][key]
+                for key, maker in [
+                    ("dde", self.dde_maker),
+                    ("dte", self.dte_maker),
+                    ("phonon", self.phonon_maker),
+                ]
+                if maker
+            ]
+
+            mrgdv_job = self.mrgdv_maker.make(
+                prev_outputs=prev_outputs,
+            )
+            jobs.append(mrgdv_job)
+
+        return Flow(
+            jobs, output=[j.output for j in jobs], name=self.name
+        )  # TODO: fix outputs
+
+    def _make_scf_and_ddk(
+        self,
+        structure: Structure | None = None,
+        restart_from: str | Path | None = None,
+    ) -> tuple[Job, Flow | None]:
+        """
+        Build the SCF job and the DDK flow shared by all perturbation chains.
+
+        Parameters
+        ----------
+        structure : Structure or None
+            A pymatgen Structure object. If None, the structure should be
+            provided through the restart_from directory.
+        restart_from : str or Path or None
+            Path to a previous calculation directory to restart from.
+
+        Returns
+        -------
+        tuple[Job, Flow or None]
+            The static job and the DDK flow (None if no ddk_maker is set).
+        """
         static_job = self.static_maker.make(
             structure=structure, restart_from=restart_from
         )
-        jobs.append(static_job)
 
+        ddk_calcs = None
         if self.ddk_maker:
             # the use of symmetries is not implemented for DDK
             perturbations = [{"idir": 1}, {"idir": 2}, {"idir": 3}]
@@ -229,9 +290,41 @@ class DfptFlowMaker(Maker):
                 outputs["dirs"].append(ddk_job.output.dir_name)
 
             ddk_calcs = Flow(ddk_jobs, outputs)
-            jobs.append(ddk_calcs)
 
-        pert_jobs_generator = generate_perts(
+        return static_job, ddk_calcs
+
+    def _make_pert_job(
+        self,
+        static_job: Job,
+        ddk_calcs: Flow | None,
+        dde_maker: BaseAbinitMaker | None = None,
+        dte_maker: BaseAbinitMaker | None = None,
+        dde_warm_start_from: list | None = None,
+    ) -> Job:
+        """
+        Build the ``generate_perts`` job for a set of response makers.
+
+        Parameters
+        ----------
+        static_job : Job
+            The SCF job providing the ground-state input and outputs.
+        ddk_calcs : Flow or None
+            The DDK flow providing the DDK outputs, or None.
+        dde_maker : .BaseAbinitMaker or None
+            The DDE maker to use. Defaults to ``self.dde_maker``.
+        dte_maker : .BaseAbinitMaker or None
+            The DTE maker to use. Defaults to ``self.dte_maker``.
+        dde_warm_start_from : list or None
+            Optional per-perturbation list of previous DDE output directories
+            whose 1WF files are read by the DDE jobs as the initial guess
+            (ABINIT RF restart). Forwarded to :func:`.generate_perts`.
+
+        Returns
+        -------
+        Job
+            The ``generate_perts`` job.
+        """
+        return generate_perts(
             gsinput=static_job.output.input.abinit_input,
             skip_dte_permutations=self.dte_skip_permutations,
             use_dde_symmetries=self.use_dde_sym,
@@ -239,65 +332,72 @@ class DfptFlowMaker(Maker):
             qptopt=self.qptopt,
             qpt_list=self.qpt_list,
             user_qpoints_settings=self.user_qpoints_settings,
-            dde_maker=self.dde_maker,
+            dde_maker=self.dde_maker if dde_maker is None else dde_maker,
             wfq_maker=self.wfq_maker,
             phonon_maker=self.phonon_maker,
-            dte_maker=self.dte_maker,
+            dte_maker=self.dte_maker if dte_maker is None else dte_maker,
             scf_output=static_job.output.dir_name,
-            ddk_output=None if self.ddk_maker is None else ddk_calcs.output["dirs"],
+            ddk_output=None if ddk_calcs is None else ddk_calcs.output["dirs"],
+            dde_warm_start_from=dde_warm_start_from,
         )
-        jobs.append(pert_jobs_generator)
 
-        if self.mrgddb_maker:
+    def _make_mrgddb_anaddb(
+        self,
+        pert_job: Job,
+        static_job: Job,
+        makers: tuple,
+        mrgddb_maker: Maker | None = None,
+        anaddb_maker: Maker | None = None,
+    ) -> list:
+        """
+        Build the MrgDdb and Anaddb jobs analyzing the DDB of a pert job.
+
+        Parameters
+        ----------
+        pert_job : Job
+            The ``generate_perts`` job whose DDE/DTE/phonon outputs are merged.
+        static_job : Job
+            The SCF job providing the structure for the Anaddb job.
+        makers : tuple
+            The (dde_maker, dte_maker, phonon_maker) used to build ``pert_job``;
+            only the non-None entries contribute DDB files to merge.
+        mrgddb_maker : .Maker or None
+            The MrgDdb maker to use. Defaults to ``self.mrgddb_maker``.
+        anaddb_maker : .Maker or None
+            The Anaddb maker to use. Defaults to ``self.anaddb_maker``.
+
+        Returns
+        -------
+        list
+            The MrgDdb job, followed by the Anaddb job if both makers are set
+            (and qpt_list is None). Empty if no mrgddb_maker is set.
+        """
+        mrgddb_maker = self.mrgddb_maker if mrgddb_maker is None else mrgddb_maker
+        anaddb_maker = self.anaddb_maker if anaddb_maker is None else anaddb_maker
+        jobs = []
+        if mrgddb_maker:
             # merge the DDE, DTE and Phonon DDB.
             prev_outputs = [
-                pert_jobs_generator.output["dirs"][key]
-                for key, maker in [
-                    ("dde", self.dde_maker),
-                    ("dte", self.dte_maker),
-                    ("phonon", self.phonon_maker),
-                ]
+                pert_job.output["dirs"][key]
+                for key, maker in zip(("dde", "dte", "phonon"), makers, strict=True)
                 if maker
             ]
 
-            mrgddb_job = self.mrgddb_maker.make(
+            mrgddb_job = mrgddb_maker.make(
                 prev_outputs=prev_outputs,
             )
-
             jobs.append(mrgddb_job)
 
-        if self.mrgdv_maker:
-            # merge the DDE and Phonon POT files.
-            prev_outputs = []
-            if self.ddk_maker:
-                prev_outputs.extend(ddk_calcs.output["dirs"])
-            prev_outputs = prev_outputs + [
-                pert_jobs_generator.output["dirs"][key]
-                for key, maker in [
-                    ("dde", self.dde_maker),
-                    ("dte", self.dte_maker),
-                    ("phonon", self.phonon_maker),
-                ]
-                if maker
-            ]
+            # It could be possible to handle the case of qpt_list not None by
+            # using a different anaddb_maker that calculates only the
+            # frequencies at the selected qpoints. Unlikely case. Not handled.
+            if anaddb_maker and self.qpt_list is None:
+                # analyze a merged DDB.
+                jobs.append(
+                    anaddb_maker.make(
+                        structure=static_job.output.structure,
+                        prev_outputs=mrgddb_job.output.dir_name,
+                    )
+                )
 
-            mrgdv_job = self.mrgdv_maker.make(
-                prev_outputs=prev_outputs,
-            )
-            jobs.append(mrgdv_job)
-
-        # It could be possible to handle the case of qpt_list not None by
-        # using a different anaddb_maker that calculates only the frequencies
-        # at the selected qpoints. Unlikely case. Not handled at the moment.
-        if self.anaddb_maker and self.qpt_list is None:
-            # analyze a merged DDB.
-            anaddb_job = self.anaddb_maker.make(
-                structure=static_job.output.structure,
-                prev_outputs=mrgddb_job.output.dir_name,
-            )
-
-            jobs.append(anaddb_job)
-
-        return Flow(
-            jobs, output=[j.output for j in jobs], name=self.name
-        )  # TODO: fix outputs
+        return jobs

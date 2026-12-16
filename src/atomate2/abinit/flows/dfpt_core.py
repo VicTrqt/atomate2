@@ -19,7 +19,6 @@ from atomate2.abinit.jobs.response import (
     DdkMaker,
     DteMaker,
     PhononResponseMaker,
-    generate_perts,
 )
 from atomate2.abinit.sets.core import PhononsStaticSetGenerator, ShgStaticSetGenerator
 
@@ -199,9 +198,9 @@ class ShgFlowMaker(DfptFlowMaker):
         """
         Build the combined flow by grafting a scissored chain onto the usual flow.
 
-        The no-scissor branch is the standard :meth:`DfptFlowMaker.make`
-        flow, built unchanged (shared SCF and DDK jobs, DDE, DTE, MrgDdb,
-        Anaddb). On top of it, a second chain is appended: a scissored
+        The no-scissor branch is built with the same helpers as the standard
+        :meth:`DfptFlowMaker.make` flow (shared SCF and DDK jobs, DDE, DTE,
+        MrgDdb, Anaddb). On top of it, a second chain is appended: a scissored
         DDE/DTE ``generate_perts`` flow whose DDE jobs are warm-started from
         the no-scissor DDE 1WF files (via ``dde_warm_start_from``) and
         carry ``dfpt_sciss``, closed by its own MrgDdb and Anaddb jobs. The
@@ -213,15 +212,19 @@ class ShgFlowMaker(DfptFlowMaker):
                 "dte_maker to be provided."
             )
 
-        # The usual no-scissor SHG flow, built by the parent class
-        base_flow = super().make(structure=structure, restart_from=restart_from)
-        static_job = base_flow.jobs[0]
-        ddk_calcs = base_flow.jobs[1]
-        pert_plain = next(
-            job
-            for job in base_flow.jobs
-            if getattr(getattr(job, "function", None), "__name__", None)
-            == "generate_perts"
+        # Shared SCF and DDK, then the usual no-scissor chain, both built with
+        # the same helpers as the standard DfptFlowMaker.make flow
+        static_job, ddk_calcs = self._make_scf_and_ddk(
+            structure=structure, restart_from=restart_from
+        )
+        pert_plain = self._make_pert_job(static_job, ddk_calcs)
+        jobs: list = [static_job, ddk_calcs, pert_plain]
+        jobs.extend(
+            self._make_mrgddb_anaddb(
+                pert_plain,
+                static_job,
+                makers=(self.dde_maker, self.dte_maker, self.phonon_maker),
+            )
         )
 
         # Scissored DDE maker: same as the no-scissor one, plus dfpt_sciss
@@ -241,43 +244,27 @@ class ShgFlowMaker(DfptFlowMaker):
         # Scissored DDE + DTE chain, warm-started from the no-scissor DDE
         # (still linked to the shared SCF and DDK outputs). The dependency
         # on pert_plain creates the warm-start edge in the flow graph.
-        pert_sciss = generate_perts(
-            gsinput=static_job.output.input.abinit_input,
-            scf_output=static_job.output.dir_name,
-            ddk_output=ddk_calcs.output["dirs"],
-            skip_dte_permutations=self.dte_skip_permutations,
-            use_dde_symmetries=self.use_dde_sym,
-            ngqpt=self.ngqpt,
-            qptopt=self.qptopt,
-            qpt_list=self.qpt_list,
-            user_qpoints_settings=self.user_qpoints_settings,
+        pert_sciss = self._make_pert_job(
+            static_job,
+            ddk_calcs,
             dde_maker=sciss_dde_maker,
             dte_maker=sciss_dte_maker,
             dde_warm_start_from=pert_plain.output["dirs"]["dde"],
         )
         pert_sciss.append_name(" (scissor)", dynamic=False)
-
-        jobs: list = [base_flow, pert_sciss]
+        jobs.append(pert_sciss)
 
         # The scissored chain gets its own MrgDdb and Anaddb jobs, so that the
         # scissored DDB is never merged with the no-scissor one
-        if self.mrgddb_maker:
-            sciss_mrgddb_job = replace(
-                self.mrgddb_maker, name="Merge DDB (scissor)"
-            ).make(
-                prev_outputs=[
-                    pert_sciss.output["dirs"]["dde"],
-                    pert_sciss.output["dirs"]["dte"],
-                ]
+        jobs.extend(
+            self._make_mrgddb_anaddb(
+                pert_sciss,
+                static_job,
+                makers=(sciss_dde_maker, sciss_dte_maker, None),
+                mrgddb_maker=replace(self.mrgddb_maker, name="Merge DDB (scissor)"),
+                anaddb_maker=replace(self.anaddb_maker, name="Anaddb (scissor)"),
             )
-            jobs.append(sciss_mrgddb_job)
-            if self.anaddb_maker:
-                jobs.append(
-                    replace(self.anaddb_maker, name="Anaddb (scissor)").make(
-                        structure=static_job.output.structure,
-                        prev_outputs=sciss_mrgddb_job.output.dir_name,
-                    )
-                )
+        )
 
         return Flow(jobs, output=[j.output for j in jobs], name=self.name)
 
