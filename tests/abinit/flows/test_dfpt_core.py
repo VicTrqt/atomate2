@@ -164,7 +164,7 @@ def test_run_silicon_carbide_shg_scissor_combined(
     assert len(anaddb_outputs) == 2
 
 
-def test_shg_flow_maker_with_scissor_combined(
+def test_shg_scissor_combined_flow_maker(
     abinit_test_dir: Path,
     clean_dir: Path,
 ) -> None:

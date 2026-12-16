@@ -262,9 +262,9 @@ def shg_scissor_combined_flow(
     """
     Build the combined no-scissor/with-scissor SHG flow at run time.
 
-    Job wrapper around :meth:`ShgFlowMaker.make` for the case where the
-    scissor is only known as the output of a previous job (e.g. the band gap
-    of an upstream band structure calculation). The arguments of a job are
+    Job wrapper around :meth:`ShgScissorCombinedFlowMaker.make` for the case
+    where the scissor is only known as the output of a previous job (e.g. the
+    band gap of an upstream band structure calculation). The arguments of a job are
     resolved at run time, so ``structure`` and ``bandgap_high`` may be output
     references of upstream jobs; the scissor is computed inside this job as
     ``bandgap_high - bandgap_low`` (references do not support arithmetic at
@@ -309,6 +309,9 @@ def shg_scissor_combined_flow(
     scissor = bandgap_high - bandgap_low
     maker_fields = {f.name: getattr(maker, f.name) for f in fields(maker)}
     maker_fields.pop("scissor", None)
+    if not isinstance(maker, ShgScissorCombinedFlowMaker):
+        # use the combined flow name unless the maker is already combined
+        maker_fields["name"] = ShgScissorCombinedFlowMaker.name
     combined_maker = ShgScissorCombinedFlowMaker(**maker_fields, scissor=scissor)
     return Response(
         replace=combined_maker.make(structure=structure, restart_from=restart_from)

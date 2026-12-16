@@ -370,7 +370,7 @@ def generate_perts(
         else:
             dde_perts = [{"idir": 1}, {"idir": 2}, {"idir": 3}]
 
-        dde_prev: str | list[str] | list[list[str]] = scf_output + ddk_output
+        dde_prev: list[str] | list[list[str]] = scf_output + ddk_output
         if dde_warm_start_from is not None:
             warm_start = list(dde_warm_start_from)
             if len(warm_start) != len(dde_perts):
